@@ -6,35 +6,78 @@ const createOrder = async (req, res) => {
   try {
     const { items, deliveryDate, deliveryAddress } = req.body;
 
-    if (!items || items.length === 0) {
+    if (!Array.isArray(items) || items.length === 0) {
       return res.status(400).json({ message: 'Cart is empty' });
     }
 
-    let totalAmount = 0;
+    const trimmedAddress = typeof deliveryAddress === 'string' ? deliveryAddress.trim() : '';
+    if (trimmedAddress.length < 10) {
+      return res.status(400).json({ message: 'Please enter a complete delivery address' });
+    }
 
-    // Stock check aur total calculation
+    const parsedDate = new Date(deliveryDate);
+    const todayStart = new Date();
+    todayStart.setHours(0, 0, 0, 0);
+
+    if (!deliveryDate || Number.isNaN(parsedDate.getTime()) || parsedDate < todayStart) {
+      return res.status(400).json({ message: 'Please select a valid today or future delivery date' });
+    }
+
+    let totalAmount = 0;
+    const verifiedItems = [];
+
+    // Stock, tenure plan aur total calculation server se verify karein
     for (const item of items) {
+      const qty = Number(item.quantity);
+      if (!Number.isInteger(qty) || qty < 1) {
+        return res.status(400).json({ message: 'Invalid item quantity' });
+      }
+
       const product = await Product.findById(item.productId);
       if (!product) {
         return res.status(404).json({ message: 'Product not found' });
       }
-      if (product.stock < item.quantity) {
+      if (product.stock < qty) {
         return res.status(400).json({ message: `Insufficient stock for ${product.name}` });
       }
+
+      const matchingPlan = Array.isArray(product.tenureOptions)
+        ? product.tenureOptions.find((p) => Number(p.tenureMonths) === Number(item.tenureMonths))
+        : null;
+
+      const monthlyRent = matchingPlan ? Number(matchingPlan.monthlyRent) : Number(item.monthlyRent);
+      const tenureMonths = matchingPlan ? Number(matchingPlan.tenureMonths) : Number(item.tenureMonths);
+      const securityDeposit = Number(product.securityDeposit ?? item.securityDeposit ?? 0);
+
+      if (!monthlyRent || monthlyRent < 0 || !tenureMonths || tenureMonths < 1) {
+        return res.status(400).json({ message: `Invalid rental plan for ${product.name}` });
+      }
+
       // First month rent + security deposit
-      totalAmount += (item.monthlyRent + item.securityDeposit) * item.quantity;
+      totalAmount += (monthlyRent + securityDeposit) * qty;
+
+      verifiedItems.push({
+        productId: product._id,
+        name: product.name,
+        image: product.images?.[0] || item.image || '',
+        category: product.category,
+        tenureMonths,
+        monthlyRent,
+        securityDeposit,
+        quantity: qty,
+      });
     }
 
     const order = await Order.create({
       userId: req.user._id,
-      items,
+      items: verifiedItems,
       totalAmount,
-      deliveryDate,
-      deliveryAddress,
+      deliveryDate: parsedDate,
+      deliveryAddress: trimmedAddress,
     });
 
     // Stock reduce karein
-    for (const item of items) {
+    for (const item of verifiedItems) {
       await Product.findByIdAndUpdate(item.productId, {
         $inc: { stock: -item.quantity },
       });
@@ -75,6 +118,11 @@ const getAllOrders = async (req, res) => {
 const updateOrderStatus = async (req, res) => {
   try {
     const { status } = req.body;
+    const allowedStatuses = ['Pending', 'Delivered', 'Active', 'Return Requested', 'Returned'];
+    if (!allowedStatuses.includes(status)) {
+      return res.status(400).json({ message: 'Invalid order status' });
+    }
+
     const order = await Order.findById(req.params.id);
 
     if (!order) {
